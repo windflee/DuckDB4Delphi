@@ -1,0 +1,16 @@
+package DuckDB4DelphiD;
+
+{$R *.res}
+{$DESCRIPTION 'DuckDB 2.0 Components - Design time'}
+{$DESIGNONLY}
+{$IMPLICITBUILD ON}
+
+requires
+  rtl,
+  designide,
+  DuckDB4DelphiR;
+
+contains
+  DuckDB.Reg in '..\Source\DuckDB.Reg.pas';
+
+end.

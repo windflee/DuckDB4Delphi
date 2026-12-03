@@ -1,0 +1,19 @@
+package DuckDB4DelphiR;
+
+{$R *.res}
+{$DESCRIPTION 'DuckDB 2.0 Components - Runtime'}
+{$RUNONLY}
+{$IMPLICITBUILD ON}
+
+requires
+  rtl,
+  dbrtl,
+  FireDAC,
+  FireDACCommonDriver,
+  FireDACCommon;
+
+contains
+  DuckDB.API in '..\Source\DuckDB.API.pas',
+  DuckDB.Components in '..\Source\DuckDB.Components.pas';
+
+end.

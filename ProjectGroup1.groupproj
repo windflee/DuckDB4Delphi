@@ -1,0 +1,60 @@
+﻿<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+    <PropertyGroup>
+        <ProjectGuid>{A65E70BC-8CD7-4418-870A-D48CE17C5425}</ProjectGuid>
+    </PropertyGroup>
+    <ItemGroup>
+        <Projects Include="Packages\DuckDB4DelphiR.dproj">
+            <Dependencies/>
+        </Projects>
+        <Projects Include="Packages\DuckDB4DelphiD.dproj">
+            <Dependencies/>
+        </Projects>
+        <Projects Include="Demo\DuckDBDemo.dproj">
+            <Dependencies/>
+        </Projects>
+    </ItemGroup>
+    <ProjectExtensions>
+        <Borland.Personality>Default.Personality.12</Borland.Personality>
+        <Borland.ProjectType/>
+        <BorlandProject>
+            <Default.Personality/>
+        </BorlandProject>
+    </ProjectExtensions>
+    <Target Name="DuckDB4DelphiR">
+        <MSBuild Projects="Packages\DuckDB4DelphiR.dproj"/>
+    </Target>
+    <Target Name="DuckDB4DelphiR:Clean">
+        <MSBuild Projects="Packages\DuckDB4DelphiR.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="DuckDB4DelphiR:Make">
+        <MSBuild Projects="Packages\DuckDB4DelphiR.dproj" Targets="Make"/>
+    </Target>
+    <Target Name="DuckDB4DelphiD">
+        <MSBuild Projects="Packages\DuckDB4DelphiD.dproj"/>
+    </Target>
+    <Target Name="DuckDB4DelphiD:Clean">
+        <MSBuild Projects="Packages\DuckDB4DelphiD.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="DuckDB4DelphiD:Make">
+        <MSBuild Projects="Packages\DuckDB4DelphiD.dproj" Targets="Make"/>
+    </Target>
+    <Target Name="DuckDBDemo">
+        <MSBuild Projects="Demo\DuckDBDemo.dproj"/>
+    </Target>
+    <Target Name="DuckDBDemo:Clean">
+        <MSBuild Projects="Demo\DuckDBDemo.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="DuckDBDemo:Make">
+        <MSBuild Projects="Demo\DuckDBDemo.dproj" Targets="Make"/>
+    </Target>
+    <Target Name="Build">
+        <CallTarget Targets="DuckDB4DelphiR;DuckDB4DelphiD;DuckDBDemo"/>
+    </Target>
+    <Target Name="Clean">
+        <CallTarget Targets="DuckDB4DelphiR:Clean;DuckDB4DelphiD:Clean;DuckDBDemo:Clean"/>
+    </Target>
+    <Target Name="Make">
+        <CallTarget Targets="DuckDB4DelphiR:Make;DuckDB4DelphiD:Make;DuckDBDemo:Make"/>
+    </Target>
+    <Import Project="$(BDS)\Bin\CodeGear.Group.Targets" Condition="Exists('$(BDS)\Bin\CodeGear.Group.Targets')"/>
+</Project>
