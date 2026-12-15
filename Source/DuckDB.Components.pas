@@ -14,6 +14,25 @@ uses
 type
   EDuckDBError = class(Exception);
 
+  { Tracks a duckdb_database handle shared by one or more TDuckDBConnection
+    instances - either explicitly (via the ShareWith property) or automatically
+    (several connections using the same ":memory:NAME" Database value) - so
+    they each get their own duckdb_connection cursor but see the same in-memory
+    or on-disk data. RefCount starts at 1 when the owning instance opens the
+    database; duckdb_close only happens once every sharing connection has closed.
+    NamedKey is '' for an anonymous/ShareWith-only database, or the "NAME" part
+    of ":memory:NAME" when this entry lives in the process-wide named-memory
+    registry (see NamedMemoryDBs below). }
+  TDuckDBSharedDB = class
+  public
+    DB: duckdb_database;
+    RefCount: Integer;       // counts live TDuckDBConnection cursors only - see
+                              // NamedMemoryDBs below for why a named entry outlives this
+    NamedKey: string;
+    constructor Create(ADB: duckdb_database; const AKey: string = '');
+  end;
+
+
   TDuckDBConnection = class(TComponent)
   private
     FDB: duckdb_database;
@@ -23,13 +42,18 @@ type
     FOptions: TStrings;
     FReadOnly: Boolean;
     FStreamedConnected: Boolean;
+    FShareWith: TDuckDBConnection;
+    FShared: TDuckDBSharedDB;        // non-nil once Open has run, shared or not
+    FNamedKey: string;               // non-'' if FShared is registered under NamedMemoryDBs
     FBeforeConnect, FAfterConnect, FAfterDisconnect: TNotifyEvent;
     function GetConnected: Boolean;
     procedure SetConnected(const Value: Boolean);
     procedure SetOptions(const Value: TStrings);
     function GetVersion: string;
+    procedure SetShareWith(const Value: TDuckDBConnection);
   protected
     procedure Loaded; override;
+    procedure Notification(AComponent: TComponent; Operation: TOperation); override;
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -43,14 +67,39 @@ type
     procedure Rollback;
     procedure Interrupt;
     procedure CheckConnected;
+    // ---- Parquet export / import (uses DuckDB's built-in COPY / read_parquet) ----
+    // ACompression: 'zstd' (default), 'snappy', 'gzip', 'lz4', 'uncompressed'
+    procedure SaveTableToParquet(const ATableName, AFileName: string;
+      const ACompression: string = 'zstd');
+    procedure SaveQueryToParquet(const ASQL, AFileName: string;
+      const ACompression: string = 'zstd');
+    // AReplace=True: CREATE OR REPLACE TABLE ... ; False: INSERT INTO existing table
+    procedure LoadTableFromParquet(const ATableName, AFileName: string;
+      AReplace: Boolean = True);
+    // Writes every table of the database as <ADirectory>\<table>.parquet (+ schema.sql/load.sql)
+    procedure SaveDatabaseToParquet(const ADirectory: string);
+    procedure LoadDatabaseFromParquet(const ADirectory: string);
     property Handle: duckdb_connection read FConn;
     property DBHandle: duckdb_database read FDB;
     property Version: string read GetVersion;
   published
-    property Database: string read FDatabase write FDatabase;   // '' or ':memory:' = in-memory
+    // '' or ':memory:' = anonymous in-memory db: data is lost the moment the
+    // last connection using it closes. ':memory:NAME' = named in-memory db:
+    // shared by every connection that opens the same NAME, AND the data is
+    // kept alive in this process even while no connection is open on it -
+    // call DuckDBReleaseNamedMemoryDB(NAME) to actually free it.
+    property Database: string read FDatabase write FDatabase;
     property LibraryPath: string read FLibraryPath write FLibraryPath;
     property Options: TStrings read FOptions write SetOptions;  // e.g. threads=4, memory_limit=2GB
     property ReadOnly: Boolean read FReadOnly write FReadOnly default False;
+    // When set (to another TDuckDBConnection that will be/is Open), this
+    // connection does not open its own database: it attaches a brand-new
+    // duckdb_connection cursor to ShareWith's duckdb_database, so both
+    // instances read/write the very same data (handy for a shared :memory:
+    // database, or several independent cursors onto one file database).
+    // Database/Options/ReadOnly are then ignored - the shared database's
+    // settings apply. ShareWith must already be Open (or opened first).
+    property ShareWith: TDuckDBConnection read FShareWith write SetShareWith;
     property Connected: Boolean read GetConnected write SetConnected default False;
     property BeforeConnect: TNotifyEvent read FBeforeConnect write FBeforeConnect;
     property AfterConnect: TNotifyEvent read FAfterConnect write FAfterConnect;
@@ -193,14 +242,60 @@ type
     property TableName: string read FTableName write FTableName;
   end;
 
+{ True for '' is NOT included here: only strings that start with ':memory:'
+  (case-insensitive), i.e. ':memory:' itself or ':memory:NAME'. }
+function IsMemoryDatabase(const ADatabase: string): Boolean;
+{ '' for ':memory:' (anonymous) or anything not starting with ':memory:';
+  the NAME part for ':memory:NAME'. }
+function NamedMemoryKey(const ADatabase: string): string;
+
+{ A ":memory:NAME" database is kept alive in this process for as long as the
+  app is running, even while zero TDuckDBConnection instances reference it -
+  unlike a plain ":memory:" (anonymous) database, which disappears the moment
+  its last connection closes. Call this to explicitly drop a named database
+  and free its memory once you are done with it (no-op if NAME is not open,
+  or still in use by a live connection - Close those first). }
+procedure DuckDBReleaseNamedMemoryDB(const AName: string);
+{ Drops every named in-memory database currently held, freeing their memory.
+  Connections still pointing at one of them become unusable until reopened. }
+procedure DuckDBReleaseAllNamedMemoryDBs;
+
 implementation
 
-uses System.Math, System.DateUtils;
+uses System.Math, System.DateUtils, System.Generics.Collections, System.SyncObjs;
 
 const QuoteChars = [#39, '"'];
+const MemoryPrefix = ':memory:';
 
 function U8(const S: string): UTF8String; inline; begin Result := UTF8Encode(S); end;
 function FromU8(P: PAnsiChar): string; begin Result := UTF8ToString(RawByteString(P)); end;
+
+function IsMemoryDatabase(const ADatabase: string): Boolean;
+begin
+  Result := (ADatabase = MemoryPrefix) or
+    (Length(ADatabase) > Length(MemoryPrefix)) and
+    SameText(Copy(ADatabase, 1, Length(MemoryPrefix)), MemoryPrefix);
+end;
+
+function NamedMemoryKey(const ADatabase: string): string;
+begin
+  if (Length(ADatabase) > Length(MemoryPrefix)) and
+     SameText(Copy(ADatabase, 1, Length(MemoryPrefix)), MemoryPrefix) then
+    Result := Copy(ADatabase, Length(MemoryPrefix) + 1, MaxInt)
+  else
+    Result := '';
+end;
+
+{ Process-wide registry of named in-memory databases (":memory:NAME"), so any
+  two TDuckDBConnection instances using the same NAME - anywhere in the app,
+  with no reference to each other - share the same data, the way
+  duckdb.connect(':memory:NAME') does for the Python/CLI clients. DuckDB's C
+  API has no such concept itself: it is emulated here by keeping one real
+  anonymous in-memory duckdb_database per NAME alive for as long as at least
+  one connection references it. }
+var
+  NamedMemoryDBs: TDictionary<string, TDuckDBSharedDB>;
+  NamedMemoryLock: TCriticalSection;
 
 { Scan SQL for :name placeholders (outside quotes, skipping :: casts).
   Returns SQL with ? placeholders; fills Names in order of appearance. }
@@ -280,6 +375,14 @@ end;
 
 { ---------------- TDuckDBConnection ---------------- }
 
+constructor TDuckDBSharedDB.Create(ADB: duckdb_database; const AKey: string);
+begin
+  inherited Create;
+  DB := ADB;
+  RefCount := 1;
+  NamedKey := AKey;
+end;
+
 constructor TDuckDBConnection.Create(AOwner: TComponent);
 begin
   inherited;
@@ -290,7 +393,18 @@ destructor TDuckDBConnection.Destroy;
 begin
   Close;
   FOptions.Free;
+  if FShareWith <> nil then FShareWith.RemoveFreeNotification(Self);
   inherited;
+end;
+
+procedure TDuckDBConnection.Notification(AComponent: TComponent; Operation: TOperation);
+begin
+  inherited;
+  if (Operation = opRemove) and (AComponent = FShareWith) then
+  begin
+    Close;             // the connection we were sharing with is going away
+    FShareWith := nil;
+  end;
 end;
 
 procedure TDuckDBConnection.Loaded;
@@ -309,6 +423,14 @@ end;
 
 procedure TDuckDBConnection.SetOptions(const Value: TStrings); begin FOptions.Assign(Value); end;
 
+procedure TDuckDBConnection.SetShareWith(const Value: TDuckDBConnection);
+begin
+  if Connected then raise EDuckDBError.Create('Cannot change ShareWith while connected - Close first');
+  if FShareWith <> nil then FShareWith.RemoveFreeNotification(Self);
+  FShareWith := Value;
+  if FShareWith <> nil then FShareWith.FreeNotification(Self);
+end;
+
 function TDuckDBConnection.GetVersion: string;
 begin
   DuckDBLoadLibrary(FLibraryPath);
@@ -317,10 +439,58 @@ end;
 
 procedure TDuckDBConnection.Open;
 var Cfg: duckdb_config; Err: PAnsiChar; Path, N, V: UTF8String; I: Integer; Msg: string;
+    Key: string;
 begin
   if Connected then Exit;
   if Assigned(FBeforeConnect) then FBeforeConnect(Self);
   DuckDBLoadLibrary(FLibraryPath);
+
+  if FShareWith <> nil then
+  begin
+    // Attach a brand-new cursor to the already-open shared database -
+    // Database/Options/ReadOnly are not used in this mode.
+    FShareWith.CheckConnected;
+    FShared := FShareWith.FShared;
+    Inc(FShared.RefCount);
+    FDB := FShared.DB;
+    if duckdb_connect(FDB, FConn) <> DuckDBSuccess then
+    begin
+      Dec(FShared.RefCount);
+      FShared := nil; FDB := nil; FConn := nil;
+      raise EDuckDBError.Create('Cannot connect to shared database');
+    end;
+    if Assigned(FAfterConnect) then FAfterConnect(Self);
+    Exit;
+  end;
+
+  Key := NamedMemoryKey(FDatabase);   // '' unless Database = ':memory:NAME'
+  if Key <> '' then
+  begin
+    NamedMemoryLock.Enter;
+    try
+      if NamedMemoryDBs.TryGetValue(Key, FShared) then
+      begin
+        // Another connection already opened ':memory:NAME' - just add a cursor to it.
+        Inc(FShared.RefCount);
+        FDB := FShared.DB;
+        if duckdb_connect(FDB, FConn) <> DuckDBSuccess then
+        begin
+          Dec(FShared.RefCount);
+          FShared := nil; FDB := nil; FConn := nil;
+          raise EDuckDBError.Create('Cannot connect to named in-memory database "' + Key + '"');
+        end;
+        FNamedKey := Key;
+        if Assigned(FAfterConnect) then FAfterConnect(Self);
+        Exit;
+      end;
+      // First connection to use this NAME: fall through to open a real
+      // anonymous in-memory database below, then register it under Key
+      // (still inside the lock, so a racing Open elsewhere cannot miss it).
+    finally
+      NamedMemoryLock.Leave;
+    end;
+  end;
+
   if duckdb_create_config(Cfg) <> DuckDBSuccess then raise EDuckDBError.Create('Cannot create DuckDB config');
   try
     if FReadOnly then duckdb_set_config(Cfg, 'access_mode', 'READ_ONLY');
@@ -331,7 +501,11 @@ begin
         if duckdb_set_config(Cfg, PAnsiChar(N), PAnsiChar(V)) <> DuckDBSuccess then
           raise EDuckDBError.CreateFmt('Invalid DuckDB option: %s', [FOptions[I]]);
       end;
-    if (FDatabase = '') or SameText(FDatabase, ':memory:') then Path := '' else Path := U8(FDatabase);
+    // DuckDB's C API has no built-in notion of a "named" in-memory database -
+    // '' and ':memory:' and ':memory:NAME' are all equivalent to it: an
+    // anonymous in-memory database. Key (above) / NamedMemoryDBs is what
+    // actually makes same-named connections share one such database.
+    if (FDatabase = '') or IsMemoryDatabase(FDatabase) then Path := '' else Path := U8(FDatabase);
     Err := nil;
     if duckdb_open_ext(PAnsiChar(Path), FDB, Cfg, Err) <> DuckDBSuccess then
     begin
@@ -347,6 +521,17 @@ begin
     duckdb_close(FDB); FDB := nil; FConn := nil;
     raise EDuckDBError.Create('Cannot connect to database');
   end;
+  FShared := TDuckDBSharedDB.Create(FDB, Key);   // this instance owns the database handle
+  if Key <> '' then
+  begin
+    FNamedKey := Key;
+    NamedMemoryLock.Enter;
+    try
+      NamedMemoryDBs.Add(Key, FShared);
+    finally
+      NamedMemoryLock.Leave;
+    end;
+  end;
   if Assigned(FAfterConnect) then FAfterConnect(Self);
 end;
 
@@ -355,10 +540,76 @@ var WasOpen: Boolean;
 begin
   WasOpen := FConn <> nil;
   if FConn <> nil then duckdb_disconnect(FConn);
-  if FDB <> nil then duckdb_close(FDB);
-  FConn := nil; FDB := nil;
+  if FShared <> nil then
+  begin
+    if FNamedKey <> '' then
+    begin
+      // Named in-memory databases are intentionally NOT reference-counted to
+      // death: they stay registered (and their data stays alive) even once
+      // every connection using NAME has closed, so a later Open with the
+      // same NAME finds the data again. Call DuckDBReleaseNamedMemoryDB to
+      // actually drop one. Here we only drop our own cursor's share of it.
+      NamedMemoryLock.Enter;
+      try
+        if FShared.RefCount > 0 then Dec(FShared.RefCount);
+      finally
+        NamedMemoryLock.Leave;
+      end;
+    end
+    else
+    begin
+      Dec(FShared.RefCount);
+      if FShared.RefCount <= 0 then
+      begin
+        duckdb_close(FShared.DB);
+        FShared.Free;
+      end;
+    end;
+    FShared := nil;
+  end
+  else if FDB <> nil then
+    duckdb_close(FDB);    // pre-sharing codepath safety net, should not normally be hit
+  FConn := nil; FDB := nil; FNamedKey := '';
   if WasOpen and Assigned(FAfterDisconnect) and not (csDestroying in ComponentState) then
     FAfterDisconnect(Self);
+end;
+
+procedure DuckDBReleaseNamedMemoryDB(const AName: string);
+var Shared: TDuckDBSharedDB;
+begin
+  NamedMemoryLock.Enter;
+  try
+    if NamedMemoryDBs.TryGetValue(AName, Shared) then
+    begin
+      if Shared.RefCount > 0 then
+        raise EDuckDBError.CreateFmt(
+          'Cannot release named in-memory database "%s": %d connection(s) still open',
+          [AName, Shared.RefCount]);
+      NamedMemoryDBs.Remove(AName);
+      duckdb_close(Shared.DB);
+      Shared.Free;
+    end;
+  finally
+    NamedMemoryLock.Leave;
+  end;
+end;
+
+procedure DuckDBReleaseAllNamedMemoryDBs;
+var Items: TArray<TPair<string, TDuckDBSharedDB>>;
+    I: Integer;
+begin
+  NamedMemoryLock.Enter;
+  try
+    Items := NamedMemoryDBs.ToArray;
+    for I := 0 to High(Items) do
+    begin
+      duckdb_close(Items[I].Value.DB);
+      Items[I].Value.Free;
+    end;
+    NamedMemoryDBs.Clear;
+  finally
+    NamedMemoryLock.Leave;
+  end;
 end;
 
 procedure TDuckDBConnection.CheckConnected;
@@ -405,6 +656,70 @@ procedure TDuckDBConnection.StartTransaction; begin ExecSQL('BEGIN TRANSACTION')
 procedure TDuckDBConnection.Commit; begin ExecSQL('COMMIT'); end;
 procedure TDuckDBConnection.Rollback; begin ExecSQL('ROLLBACK'); end;
 procedure TDuckDBConnection.Interrupt; begin if Connected then duckdb_interrupt(FConn); end;
+
+{ ---- Parquet helpers ---- }
+
+function SQLLiteral(const S: string): string;
+begin
+  Result := '''' + StringReplace(S, '''', '''''', [rfReplaceAll]) + '''';
+end;
+
+{ Quote a possibly schema-qualified identifier: sch.tbl -> "sch"."tbl" }
+function SQLIdent(const S: string): string;
+var Parts: TArray<string>; I: Integer;
+begin
+  Parts := S.Split(['.']);
+  Result := '';
+  for I := 0 to High(Parts) do
+  begin
+    if I > 0 then Result := Result + '.';
+    Result := Result + '"' + StringReplace(Parts[I], '"', '""', [rfReplaceAll]) + '"';
+  end;
+end;
+
+function StripSemicolon(const S: string): string;
+begin
+  Result := Trim(S);
+  while (Result <> '') and (Result[Length(Result)] = ';') do
+    Result := Trim(Copy(Result, 1, Length(Result) - 1));
+end;
+
+procedure TDuckDBConnection.SaveQueryToParquet(const ASQL, AFileName, ACompression: string);
+var Comp: string;
+begin
+  CheckConnected;
+  Comp := ACompression; if Comp = '' then Comp := 'zstd';
+  ExecSQL('COPY (' + StripSemicolon(ASQL) + ') TO ' + SQLLiteral(AFileName) +
+          ' (FORMAT PARQUET, COMPRESSION ' + SQLLiteral(Comp) + ')');
+end;
+
+procedure TDuckDBConnection.SaveTableToParquet(const ATableName, AFileName, ACompression: string);
+begin
+  SaveQueryToParquet('SELECT * FROM ' + SQLIdent(ATableName), AFileName, ACompression);
+end;
+
+procedure TDuckDBConnection.LoadTableFromParquet(const ATableName, AFileName: string; AReplace: Boolean);
+begin
+  CheckConnected;
+  if AReplace then
+    ExecSQL('CREATE OR REPLACE TABLE ' + SQLIdent(ATableName) +
+            ' AS SELECT * FROM read_parquet(' + SQLLiteral(AFileName) + ')')
+  else
+    ExecSQL('INSERT INTO ' + SQLIdent(ATableName) +
+            ' SELECT * FROM read_parquet(' + SQLLiteral(AFileName) + ')');
+end;
+
+procedure TDuckDBConnection.SaveDatabaseToParquet(const ADirectory: string);
+begin
+  CheckConnected;
+  ExecSQL('EXPORT DATABASE ' + SQLLiteral(ADirectory) + ' (FORMAT PARQUET)');
+end;
+
+procedure TDuckDBConnection.LoadDatabaseFromParquet(const ADirectory: string);
+begin
+  CheckConnected;
+  ExecSQL('IMPORT DATABASE ' + SQLLiteral(ADirectory));
+end;
 
 { ---------------- TDuckDBQuery ---------------- }
 
@@ -944,5 +1259,18 @@ begin
   if GetIsNull then Result := 0 else Result := VarToDateTime(GetValue);
 end;
 procedure TDuckDBAppenderField.SetAsDateTime(const Value: TDateTime); begin SetValue(Value); end;
+
+initialization
+  NamedMemoryDBs := TDictionary<string, TDuckDBSharedDB>.Create;
+  NamedMemoryLock := TCriticalSection.Create;
+
+finalization
+  // Named in-memory databases deliberately outlive their connections, so
+  // there will typically still be entries here at process exit - close
+  // them properly (frees DuckDB's internal memory promptly rather than
+  // relying on process teardown).
+  DuckDBReleaseAllNamedMemoryDBs;
+  NamedMemoryDBs.Free;
+  NamedMemoryLock.Free;
 
 end.
